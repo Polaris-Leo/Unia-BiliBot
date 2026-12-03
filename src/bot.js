@@ -4,7 +4,7 @@ import * as napcat from './napcat.js';
 import * as logger from './logger.js';
 import { generateDynamicCard } from './image-generator.js';
 
-const POLL_INTERVAL = 30 * 1000; // Increased to 60 seconds for performance
+const POLL_INTERVAL = 30 * 1000;
 const MAX_DELIVERY_RETRY_DELAY = 10 * 60 * 1000;
 let isFirstRun = true;
 
@@ -281,10 +281,9 @@ async function checkDynamics(user) {
     if (!user.monitorDynamic) return;
 
     const dynamics = await biliApi.getSpaceDynamics(user.mid, config.data.cookie);
-    if (!dynamics || dynamics.code !== 0 || !dynamics.data.items) return;
-
-    let items = dynamics.data.items;
-    if (items.length === 0) return;
+    // Feed outages must not stop delivery of already persisted items.
+    let items = dynamics?.code === 0 && Array.isArray(dynamics.data?.items)
+        ? dynamics.data.items : [];
 
     // Filter out live start dynamics (DYNAMIC_TYPE_LIVE_RCMD)
     // Do NOT filter pinned dynamics, because a new dynamic might be pinned immediately.
@@ -293,8 +292,6 @@ async function checkDynamics(user) {
         const isLive = item.type === 'DYNAMIC_TYPE_LIVE_RCMD';
         return !isLive;
     });
-
-    if (items.length === 0) return;
 
     // Sort by ID descending to ensure we get the true latest
     items.sort((a, b) => {
@@ -305,13 +302,12 @@ async function checkDynamics(user) {
         return 0;
     });
 
-    const latest = items[0];
-    const latestId = latest.id_str;
+    user.dynamicDeliveryState ||= {};
     let isHistory = false;
-    if (!user.lastDynamicId) {
+    if (!user.lastDynamicId && items.length > 0) {
         // First run logic (History detection)
         isHistory = true;
-        
+
         // Always prepare to process so per-target settings can decide
         // Set lastDynamicId to the second latest item (or 0) so the loop picks up the latest item.
         if (items.length > 1) {
@@ -321,170 +317,186 @@ async function checkDynamics(user) {
         }
     }
 
-    if (BigInt(latestId) <= BigInt(user.lastDynamicId)) {
-        return; // No new dynamic
-    }
-
-    // Find all new dynamics
-    const newItems = [];
+    // Persist every newly discovered item before sending anything. Later successes
+    // may advance the cursor past a failure, whose pending record remains independent.
+    let discoveredItems = false;
     for (const item of items) {
-        if (BigInt(item.id_str) > BigInt(user.lastDynamicId)) {
-            newItems.push(item);
-        } else {
-            break;
+        if (BigInt(item.id_str) > BigInt(user.lastDynamicId || '0') && !user.dynamicDeliveryState[item.id_str]) {
+            user.dynamicDeliveryState[item.id_str] = {
+                item,
+                isHistory,
+                deliveredTargets: [],
+                retryCount: 0,
+                nextRetryAt: 0
+            };
+            discoveredItems = true;
         }
     }
+    if (discoveredItems) config.save();
 
-    // Process new items (oldest first)
-    for (let i = newItems.length - 1; i >= 0; i--) {
-        const item = newItems[i];
-        
-        user.dynamicDeliveryState ||= {};
-        const deliveryState = user.dynamicDeliveryState[item.id_str] ||= {
-            deliveredTargets: [],
-            retryCount: 0,
-            nextRetryAt: 0
-        };
+    const pendingIds = Object.keys(user.dynamicDeliveryState).sort((a, b) =>
+        BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0);
+    for (const id of pendingIds) {
+        const deliveryState = user.dynamicDeliveryState[id];
         const deliveredTargets = new Set(deliveryState.deliveredTargets);
         const isRetry = deliveryState.retryCount > 0;
 
         if (deliveryState.nextRetryAt > Date.now()) {
-            console.log(`Dynamic ${item.id_str} retry deferred until ${new Date(deliveryState.nextRetryAt).toLocaleString()}.`);
-            break;
+            continue;
         }
 
-        // Render the card and build target-independent variables exactly once per dynamic.
-        const payload = await prepareDynamicPayload(item);
-        let defaultMsg = buildDynamicMessage(item, user, payload);
-        const { variables } = payload;
+        const completeDelivery = () => {
+            // Never move the cursor backwards when an older retry succeeds.
+            if (BigInt(id) > BigInt(user.lastDynamicId || '0')) user.lastDynamicId = id;
+            delete user.dynamicDeliveryState[id];
+            config.save();
+        };
+        const deferDelivery = () => {
+            deliveryState.retryCount++;
+            const retryDelay = Math.min(
+                POLL_INTERVAL * (2 ** Math.min(deliveryState.retryCount - 1, 5)),
+                MAX_DELIVERY_RETRY_DELAY
+            );
+            deliveryState.nextRetryAt = Date.now() + retryDelay;
+            deliveryState.deliveredTargets = [...deliveredTargets];
+            config.save();
+            console.warn(`Dynamic ${id} pending; retry in ${Math.round(retryDelay / 1000)}s.`);
+        };
+        const targets = [
+            ...(user.targetGroups || []).map(target => ({ target, type: 'group' })),
+            ...(user.targetPrivate || []).map(target => ({ target, type: 'private' }))
+        ].filter(({ target, type }) => {
+            const targetConfig = typeof target === 'object' ? target : { id: target };
+            if (targetConfig.monitorDynamic === false) return false;
+            // The target checkbox controls both historical deliveries and automatic retries.
+            if ((deliveryState.isHistory || isRetry) && targetConfig.monitorHistory !== true) return false;
+            return !deliveredTargets.has(`${type}:${targetConfig.id}`);
+        });
 
-        if (defaultMsg) {
-            logger.logEvent('dynamic', user, {
-                id: item.id_str,
-                type: item.type,
-                isRetry
-            });
+        // No card is needed for skipped history, removed targets or confirmed deliveries.
+        if (targets.length === 0) {
+            completeDelivery();
+            continue;
+        }
 
-            let sendResults = [];
-            let targetCount = 0;
-            let templateOverrideTargetCount = 0;
-            let failedTargetCount = 0;
-
-            const sendToTarget = async (target, type) => {
-                const isObj = typeof target === 'object';
-                const targetConfig = isObj ? target : { id: target };
-
-                if (targetConfig.monitorDynamic === false) return;
-
-                if (isHistory) {
-                    const wantsHistory = targetConfig.monitorHistory !== undefined ? targetConfig.monitorHistory : user.notifyMissed;
-                    if (!wantsHistory) return;
+        try {
+            let item = deliveryState.item || items.find(item => item.id_str === id);
+            if (!item) {
+                // Compatibility with pending records created before item snapshots existed.
+                const detail = await biliApi.getDynamicDetail(id, config.data.cookie);
+                if (detail?.code !== 0 || detail.data?.item?.id_str !== id) {
+                    throw new Error(`Cannot restore pending dynamic ${id}`);
                 }
-
-                const targetKey = `${type}:${targetConfig.id}`;
-                targetCount++;
-                if (deliveredTargets.has(targetKey)) {
-                    sendResults.push(`${targetKey}(AlreadySent)`);
-                    return;
-                }
-
-                const hasTemplateOverride = Boolean(
-                    targetConfig.dynamicMsg ||
-                    targetConfig.dynamicMsg_forward ||
-                    targetConfig.dynamicMsg_video ||
-                    targetConfig.dynamicMsg_article
-                );
-                if (hasTemplateOverride) templateOverrideTargetCount++;
-
-                // Target overrides only change message text. Reuse the already-rendered card.
-                let msg = hasTemplateOverride
-                    ? buildDynamicMessage(item, targetConfig, payload)
-                    : defaultMsg;
-                if (isRetry) msg = '<补发>\n' + msg;
-
-                let atAll = false;
-                if (type === 'group') {
-                    atAll = isObj ? (targetConfig.atAllDynamic) : user.atAllDynamic;
-                }
-
-                if (atAll) {
-                    msg = `[CQ:at,qq=all]\n${msg}`;
-                }
-
-                console.log(`[Bot] Sending dynamic msg for ${variables.name} to ${type} ${targetConfig.id}`);
-
-                try {
-                    if (type === 'group') {
-                        await napcat.sendGroupMsg(targetConfig.id, msg);
-                    } else {
-                        await napcat.sendPrivateMsg(targetConfig.id, msg);
-                    }
-                    deliveredTargets.add(targetKey);
-                    deliveryState.deliveredTargets = [...deliveredTargets];
-                    config.save();
-                    sendResults.push(`${type}:${targetConfig.id}(OK)`);
-                } catch (e) {
-                    console.error(`Failed to send dynamic to ${type} ${targetConfig.id}:`, e.message);
-                    failedTargetCount++;
-                    sendResults.push(`${type}:${targetConfig.id}(Fail)`);
-                }
-            };
-            
-            // Send to groups
-            for (const group of user.targetGroups) {
-                await sendToTarget(group, 'group');
+                item = detail.data.item;
             }
-            
-            // Send to private
-            if (user.targetPrivate) {
-                for (const userId of user.targetPrivate) {
-                   await sendToTarget(userId, 'private');
-                }
+            if (!deliveryState.item) {
+                deliveryState.item = item;
+                config.save();
             }
 
-            // Log the delivery report
-            if (sendResults.length > 0) {
-                logger.logEvent('delivery_report', user, {
-                    relatedId: item.id_str,
-                    msgType: 'dynamic',
-                    results: sendResults
+            // Render the card and build target-independent variables exactly once per dynamic.
+            const payload = await prepareDynamicPayload(item);
+            const defaultMsg = buildDynamicMessage(item, user, payload);
+            const { variables } = payload;
+
+            if (defaultMsg) {
+                logger.logEvent('dynamic', user, {
+                    id: item.id_str,
+                    type: item.type,
+                    isRetry
                 });
-            }
 
-            logger.logEvent('dynamic_performance', user, {
-                id: item.id_str,
-                targetCount,
-                templateOverrideTargetCount,
-                cardRenderCount: 1,
-                usedImageFallback: payload.usedImageFallback
-            });
+                let sendResults = [];
+                let targetCount = 0;
+                let templateOverrideTargetCount = 0;
+                let retryableFailureCount = 0;
 
-            // Advance only after every eligible target has been delivered.
-            if (failedTargetCount === 0) {
-                user.lastDynamicId = item.id_str;
-                delete user.dynamicDeliveryState[item.id_str];
-                config.save();
-            } else {
-                deliveryState.retryCount++;
-                const retryDelay = Math.min(
-                    POLL_INTERVAL * (2 ** Math.min(deliveryState.retryCount - 1, 5)),
-                    MAX_DELIVERY_RETRY_DELAY
-                );
-                deliveryState.nextRetryAt = Date.now() + retryDelay;
-                deliveryState.deliveredTargets = [...deliveredTargets];
-                config.save();
-                console.warn(
-                    `Dynamic ${item.id_str} failed for ${failedTargetCount} target(s); ` +
-                    `successful targets will be skipped on retry in ${Math.round(retryDelay / 1000)}s.`
-                );
-                break;
+                const sendToTarget = async (target, type) => {
+                    const isObj = typeof target === 'object';
+                    const targetConfig = isObj ? target : { id: target };
+
+                    const targetKey = `${type}:${targetConfig.id}`;
+                    targetCount++;
+                    if (deliveredTargets.has(targetKey)) {
+                        sendResults.push(`${targetKey}(AlreadySent)`);
+                        return;
+                    }
+
+                    const hasTemplateOverride = Boolean(
+                        targetConfig.dynamicMsg ||
+                        targetConfig.dynamicMsg_forward ||
+                        targetConfig.dynamicMsg_video ||
+                        targetConfig.dynamicMsg_article
+                    );
+                    if (hasTemplateOverride) templateOverrideTargetCount++;
+
+                    // Target overrides only change message text. Reuse the already-rendered card.
+                    let msg = hasTemplateOverride
+                        ? buildDynamicMessage(item, targetConfig, payload)
+                        : defaultMsg;
+                    if (isRetry) msg = '<补发>\n' + msg;
+
+                    let atAll = false;
+                    if (type === 'group') {
+                        atAll = isObj ? (targetConfig.atAllDynamic) : user.atAllDynamic;
+                    }
+
+                    if (atAll) {
+                        msg = `[CQ:at,qq=all]\n${msg}`;
+                    }
+
+                    console.log(`[Bot] Sending dynamic msg for ${variables.name} to ${type} ${targetConfig.id}`);
+
+                    try {
+                        if (type === 'group') {
+                            await napcat.sendGroupMsg(targetConfig.id, msg);
+                        } else {
+                            await napcat.sendPrivateMsg(targetConfig.id, msg);
+                        }
+                        deliveredTargets.add(targetKey);
+                        deliveryState.deliveredTargets = [...deliveredTargets];
+                        config.save();
+                        sendResults.push(`${type}:${targetConfig.id}(OK)`);
+                    } catch (e) {
+                        console.error(`Failed to send dynamic to ${type} ${targetConfig.id}:`, e.message);
+                        if (targetConfig.monitorHistory === true) retryableFailureCount++;
+                        sendResults.push(`${type}:${targetConfig.id}(Fail)`);
+                    }
+                };
+
+                for (const { target, type } of targets) {
+                    await sendToTarget(target, type);
+                }
+
+                // Log the delivery report
+                if (sendResults.length > 0) {
+                    logger.logEvent('delivery_report', user, {
+                        relatedId: item.id_str,
+                        msgType: 'dynamic',
+                        results: sendResults
+                    });
+                }
+
+                logger.logEvent('dynamic_performance', user, {
+                    id: item.id_str,
+                    targetCount,
+                    templateOverrideTargetCount,
+                    cardRenderCount: 1,
+                    usedImageFallback: payload.usedImageFallback
+                });
+
+                // Failed sends without opt-in are reported but do not stay pending.
+                if (retryableFailureCount === 0) {
+                    completeDelivery();
+                } else {
+                    deferDelivery();
+                }
             }
+        } catch (error) {
+            console.error(`Failed to process dynamic ${id}:`, error.message);
+            deferDelivery();
         }
     }
-    
-// Note: We need to modify parseDynamic to return variables too
-    // Note: We no longer update user.lastDynamicId = latestId at the end
-    // It is updated incrementally inside the loop upon success
 }
 
 async function prepareDynamicPayload(item) {
